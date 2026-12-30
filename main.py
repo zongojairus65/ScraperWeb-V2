@@ -13,7 +13,7 @@ import uuid
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 from urllib.parse import urlparse, quote_plus, parse_qs, unquote
 from xml.sax.saxutils import escape as xml_escape
 
@@ -27,9 +27,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 from google import genai
 from google.genai import types as genai_types
+from mcp.server.fastmcp import FastMCP
 from mistralai import Mistral
 from playwright.async_api import async_playwright, Route
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from reportlab.lib.pagesizes import letter
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet
@@ -277,7 +278,8 @@ async def lifespan(app: FastAPI):
     logger.info(f"Planificateur demarre avec {len(jobs)} job(s) actif(s)")
     logger.info(f"ScraperWeb V2 pret en {(time.monotonic() - startup_start) * 1000:.0f}ms")
 
-    yield
+    async with mcp_server.session_manager.run():
+        yield
 
     logger.info("Arret de ScraperWeb V2...")
     scheduler.shutdown(wait=False)
@@ -293,10 +295,108 @@ API_KEY = os.getenv("API_KEY")
 
 app = FastAPI(
     title="ScraperWeb V2 API",
-    description="API de web scraping IA — Mistral + SQLite + Export + Planification + Agent navigateur",
-    version="2.4.2",
+    description="API de web scraping IA avec outils MCP pour Claude, Gemini et autres clients compatibles",
+    version="2.5.0",
     lifespan=lifespan,
 )
+
+mcp_server = FastMCP(
+    "ScraperWeb V2",
+    instructions="Scrape des pages web et recherche des informations sur le web.",
+    streamable_http_path="/",
+    stateless_http=True,
+    json_response=True,
+)
+
+
+@mcp_server.tool()
+async def scrape_website(
+    url: str,
+    prompt: str,
+    mode: Literal["simple", "browser"] = "simple",
+) -> dict:
+    """Scrape une page web et répond à une question sur son contenu."""
+    request_id = new_request_id()
+    log = get_logger(request_id)
+    try:
+        result = await scrape_single(app, url, prompt, mode, request_id)
+        history_id = await save_to_history(
+            app.state.db,
+            result["url"],
+            prompt,
+            result["answer"],
+            mode=mode,
+            model=result.get("model", ""),
+        )
+        return {"status": "success", "id": history_id, **result}
+    except Exception as error:
+        log.exception(f"[MCP scrape_website] echec url={url} mode={mode}")
+        await save_to_history(
+            app.state.db,
+            url,
+            prompt,
+            str(error),
+            status="error",
+            mode=mode,
+        )
+        raise
+
+
+@mcp_server.tool()
+async def search_web(
+    query: str,
+    num_results: Annotated[int, Field(ge=1, le=30)] = 10,
+) -> dict:
+    """Recherche sur le web et retourne des résultats avec titres, liens et extraits."""
+    request_id = new_request_id()
+    log = get_logger(request_id)
+    engine_names = [engine["name"] for engine in SERP_ENGINES]
+    try:
+        results, engine_used, diagnostics = await fetch_serp_results(
+            app, query, num_results, request_id
+        )
+        warning = None
+        if not results:
+            warning = (
+                f"Aucun résultat trouvé sur les moteurs essayés "
+                f"({', '.join(engine_names)})."
+            )
+            log.warning(f"[MCP search_web] 0 resultat pour query={query!r}")
+
+        history_id = await save_to_history(
+            app.state.db,
+            f"serp://{'+'.join(engine_names)}",
+            query,
+            json.dumps(
+                {"results": results, "engine": engine_used, "diagnostics": diagnostics},
+                ensure_ascii=False,
+            ),
+            mode="serp",
+        )
+        return {
+            "status": "success",
+            "id": history_id,
+            "query": query,
+            "engine_used": engine_used,
+            "count": len(results),
+            "results": results,
+            "warning": warning,
+            "diagnostics": diagnostics if not results else None,
+        }
+    except Exception as error:
+        log.exception(f"[MCP search_web] echec query={query!r}")
+        await save_to_history(
+            app.state.db,
+            f"serp://{'+'.join(engine_names)}",
+            query,
+            str(error),
+            status="error",
+            mode="serp",
+        )
+        raise
+
+
+app.mount("/mcp", mcp_server.streamable_http_app())
 
 app.add_middleware(
     CORSMiddleware,
@@ -1112,6 +1212,7 @@ async def root():
             "agent":   "POST /agent/search",
             "serp":    "GET  /serp?query=...&num_results=10",
             "serp_analyze": "GET  /serp/analyze?query=...&prompt=...&num_results=10",
+            "mcp":     "POST /mcp/ (Streamable HTTP — outils scrape_website, search_web)",
             "history": "GET  /history",
             "export":  "GET  /export/{id}?format=json|csv|pdf",
             "schedule":"POST /schedule",
