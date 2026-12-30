@@ -77,6 +77,36 @@ GET /serp/analyze?query=...&prompt=...&num_results=10
   se basant dessus (mêmes fallbacks que `/scrape`). Utile pour une question
   ouverte qui ne vise pas un site précis.
 
+### MCP (Claude, Gemini et autres clients compatibles)
+Le serveur MCP utilise le transport Streamable HTTP sur `POST /mcp/` :
+- `scrape_website(url, prompt, mode)` : scrape une page et répond à une question.
+- `search_web(query, num_results)` : retourne les résultats de recherche web.
+
+Déployez l’application sur une URL accessible au client MCP. Pour un serveur
+exposé sur Internet, configurez `API_KEY` et transmettez-la dans l’en-tête
+`X-API-Key`.
+
+Claude Code :
+```bash
+claude mcp add --transport http scraperweb https://<votre-domaine>/mcp/ \
+  --header "X-API-Key: <votre-api-key>"
+```
+
+Gemini CLI (`.gemini/settings.json`) :
+```json
+{
+  "mcpServers": {
+    "scraperweb": {
+      "httpUrl": "https://<votre-domaine>/mcp/",
+      "headers": {
+        "X-API-Key": "<votre-api-key>"
+      }
+    }
+  }
+}
+```
+Si `API_KEY` n’est pas définie, retirez la configuration `headers`.
+
 ### Historique & export
 ```
 GET /history?limit=50&offset=0
@@ -193,6 +223,7 @@ l'ajouter à `init_db()`.
 
 ## Historique des versions
 
+- **2.5.0** — Serveur MCP Streamable HTTP avec outils de scraping et recherche web.
 - **2.4.0** — Logs structurés (request_id de bout en bout, fichier rotatif) +
   fonctionnalité SERP (`/serp`, `/serp/analyze`).
 - **2.3.0** — Base : scraping simple/browser, agent navigateur, historique,
